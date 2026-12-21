@@ -121,6 +121,10 @@ public class SteamClientService : ISteamService, IDisposable
     private CdnServerPool? _cdnPool;
     private readonly object _cdnPoolLock = new();
 
+    private volatile string? _preferredCdnHost;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Server> _knownCdnServers =
+        new(StringComparer.OrdinalIgnoreCase);
+
     // Token cache. The directory is configurable (Kast:DataDirectory) so the
     // cache can live on a persisted volume/data dir instead of next to the
     // binary, where container recreates and app updates wipe it.
@@ -1246,17 +1250,27 @@ public class SteamClientService : ISteamService, IDisposable
         {
             ct.ThrowIfCancellationRequested();
 
+            var routeToken = pool.RouteToken;
             var server = pool.GetServer(ct);
         try
         {
-            manifest = await _cdnClient.DownloadManifestAsync(depotId, manifestId, requestCode, server, depotKey);
-            pool.ReturnServer(server, false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, routeToken);
+            var request = _cdnClient.DownloadManifestAsync(depotId, manifestId, requestCode, server, depotKey);
+            ObserveFaultOfPossiblyAbandonedRequest(request);
+            manifest = await request.WaitAsync(linked.Token);
+            pool.ReturnServer(server, false, routeToken);
             break;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            pool.ReturnServer(server, false);
+            pool.ReturnServer(server, false, routeToken);
             throw;
+        }
+        catch (OperationCanceledException) when (routeToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("Manifest {ManifestId} request on {Host} re-routed to the new download server",
+                manifestId, server.Host);
+            attempt--;
         }
         catch (Exception ex) when (ex is TimeoutException or ObjectDisposedException)
         {
@@ -1275,12 +1289,12 @@ public class SteamClientService : ISteamService, IDisposable
                 ["cdn.server"]        = server.Host,
                 ["exception.message"] = _sanitizer.Sanitize(ex.Message)
             }));
-            pool.ReturnServer(server, true);
+            pool.ReturnServer(server, true, routeToken);
 
             if (attempt == MaxManifestRetries)
                 break;
 
-            await Task.Delay(GetSteamRetryDelay(attempt, transient), ct);
+            await DelayUnlessRerouted(GetSteamRetryDelay(attempt, transient), routeToken, ct);
         }
         }
 
@@ -1677,17 +1691,41 @@ public class SteamClientService : ISteamService, IDisposable
         {
             ct.ThrowIfCancellationRequested();
 
+            var routeToken = pool.RouteToken;
             var server = pool.GetServer(ct);
+
+            var attemptBufferAbandonedRequestMayStillWrite = System.Buffers.ArrayPool<byte>.Shared.Rent(buf.Length);
+            var attemptBufferReturnableToPool = true;
             try
             {
-                var written = await _cdnClient.DownloadDepotChunkAsync(depotId, chunk, server, buf, depotKey);
-                pool.ReturnServer(server, false); // proven good — reuse it
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, routeToken);
+                var request = _cdnClient.DownloadDepotChunkAsync(depotId, chunk, server, attemptBufferAbandonedRequestMayStillWrite, depotKey);
+                ObserveFaultOfPossiblyAbandonedRequest(request);
+                int written;
+                try
+                {
+                    written = await request.WaitAsync(linked.Token);
+                }
+                catch (OperationCanceledException) when (!request.IsCompleted)
+                {
+                    attemptBufferReturnableToPool = false;
+                    throw;
+                }
+
+                attemptBufferAbandonedRequestMayStillWrite.AsSpan(0, written).CopyTo(buf);
+                pool.ReturnServer(server, false, routeToken); // proven good — reuse it
                 return written;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                pool.ReturnServer(server, false);
+                pool.ReturnServer(server, false, routeToken);
                 throw;
+            }
+            catch (OperationCanceledException) when (routeToken.IsCancellationRequested)
+            {
+                _logger.LogDebug("Chunk request on {Host} re-routed to the new download server", server.Host);
+                attempt--;
+                continue;
             }
             catch (Exception ex) when (ex is TimeoutException or ObjectDisposedException)
             {
@@ -1712,10 +1750,15 @@ public class SteamClientService : ISteamService, IDisposable
                     ["error"]         = _sanitizer.Sanitize(ex.Message),
                     ["error.transient"] = transient
                 }));
-                pool.ReturnServer(server, true); // faulty — permanently discard it
+                pool.ReturnServer(server, true, routeToken); // faulty — permanently discard it
 
                 if (attempt < MaxChunkRetries - 1)
-                    await Task.Delay(GetSteamRetryDelay(attempt + 1, transient), ct);
+                    await DelayUnlessRerouted(GetSteamRetryDelay(attempt + 1, transient), routeToken, ct);
+            }
+            finally
+            {
+                if (attemptBufferReturnableToPool)
+                    System.Buffers.ArrayPool<byte>.Shared.Return(attemptBufferAbandonedRequestMayStillWrite);
             }
         }
 
@@ -1723,6 +1766,23 @@ public class SteamClientService : ISteamService, IDisposable
             $"Failed to download chunk after {MaxChunkRetries} attempts. Steam may be rate limiting or temporarily unavailable.",
             lastEx);
     }
+
+    private static async Task DelayUnlessRerouted(TimeSpan delay, CancellationToken routeToken, CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, routeToken);
+        try
+        {
+            await Task.Delay(delay, linked.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+        }
+    }
+
+    private static void ObserveFaultOfPossiblyAbandonedRequest(Task request) =>
+        request.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     private static TimeSpan GetSteamRetryDelay(int attempt, bool transient)
     {
@@ -1997,7 +2057,10 @@ public class SteamClientService : ISteamService, IDisposable
             {
                 CellId = _cellId
             };
-            _logger.LogInformation("CDN server pool created (cell {Cell})", _cellId);
+            if (_preferredCdnHost is { } host)
+                _cdnPool.Repoint(ResolveCdnServer(host));
+            _logger.LogInformation("CDN server pool created (cell {Cell}, server {Server})",
+                _cellId, _preferredCdnHost ?? "automatic");
             return Task.FromResult(_cdnPool);
         }
     }
@@ -2014,6 +2077,105 @@ public class SteamClientService : ISteamService, IDisposable
             _cdnPool?.Dispose();
             _cdnPool = null;
         }
+    }
+
+    private const uint CdnDiscoveryMaxServers = 100;
+    private const uint CellChosenBySteamFromOurAddress = 0;
+
+    public string? PreferredCdnHost => _preferredCdnHost;
+
+    public async Task<IReadOnlyList<CdnServerInfo>> GetCdnServersAsync(CancellationToken ct = default)
+    {
+        if (!_isConnected)
+            throw new InvalidOperationException("Not connected to Steam");
+
+        var cells = _cellId == CellChosenBySteamFromOurAddress
+            ? new[] { CellChosenBySteamFromOurAddress }
+            : new[] { _cellId, CellChosenBySteamFromOurAddress };
+        var found = new Dictionary<string, Server>(StringComparer.OrdinalIgnoreCase);
+        Exception? lastError = null;
+
+        foreach (var cell in cells)
+        {
+            try
+            {
+                var servers = await ContentServerDirectoryService.LoadAsync(
+                    _steamClient.Configuration, cell, CdnDiscoveryMaxServers, ct);
+                foreach (var server in servers)
+                {
+                    if (server.Host is not { Length: > 0 } host
+                        || server.Type is not ("CDN" or "SteamCache")
+                        || server.SteamChinaOnly)
+                        continue;
+                    found.TryAdd(host, server);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                _logger.LogWarning("CDN server discovery for cell {Cell} failed: {Error}",
+                    cell, _sanitizer.Sanitize(ex.Message));
+            }
+        }
+
+        if (found.Count == 0 && lastError is not null)
+            throw new IOException("Steam did not return a CDN server list.", lastError);
+
+        foreach (var (host, server) in found)
+            _knownCdnServers[host] = server;
+
+        return found.Values
+            .OrderBy(s => s.WeightedLoad)
+            .Select(s => new CdnServerInfo
+            {
+                Host = s.Host!,
+                IsIspCache = s.Type == "SteamCache",
+                LoadPercent = s.Load
+            })
+            .ToList();
+    }
+
+    public void SetPreferredCdnServer(string? host)
+    {
+        var normalized = NormalizeCdnHost(host);
+        if (string.Equals(normalized, _preferredCdnHost, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _preferredCdnHost = normalized;
+        _logger.LogInformation("Steam download server set to {Server}", normalized ?? "automatic");
+
+        CdnServerPool? pool;
+        lock (_cdnPoolLock)
+            pool = _cdnPool;
+
+        try
+        {
+            pool?.Repoint(normalized is null ? null : ResolveCdnServer(normalized));
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static string? NormalizeCdnHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return null;
+
+        var trimmed = host.Trim().ToLowerInvariant();
+        if (trimmed.Length > 255 || Uri.CheckHostName(trimmed) is not (UriHostNameType.Dns or UriHostNameType.IPv4))
+            throw new ArgumentException($"'{host}' is not a valid server host name.", nameof(host));
+
+        return trimmed;
+    }
+
+    private Server ResolveCdnServer(string host)
+    {
+        if (_knownCdnServers.TryGetValue(host, out var known))
+            return known;
+
+        const int HttpsPort = 443;
+        return new System.Net.DnsEndPoint(host, HttpsPort);
     }
 
     // ───── Download Benchmark ─────

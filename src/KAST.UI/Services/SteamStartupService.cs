@@ -10,6 +10,7 @@ public sealed class SteamStartupService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var steam = services.GetRequiredService<ISteamService>();
+        await RestoreDownloadServerAsync(steam, stoppingToken);
         try
         {
             var cache = SteamClientService.PeekTokenCache();
@@ -35,6 +36,27 @@ public sealed class SteamStartupService(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Steam startup connection failed");
+        }
+    }
+
+    private async Task RestoreDownloadServerAsync(ISteamService steam, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = services.CreateScope();
+            var settings = await scope.ServiceProvider.GetRequiredService<ISettingsService>().GetSettingsAsync(ct);
+            if (settings.CdnServerHost is { Length: > 0 } host)
+            {
+                steam.SetPreferredCdnServer(host);
+                logger.LogInformation("Steam downloads pinned to {Host}", host);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not restore the download server setting; using automatic selection");
         }
     }
 }

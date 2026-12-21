@@ -30,4 +30,7 @@ public class KastSettings
 
     [MaxLength(512)]
     public string? MissionDownloadBaseUrl { get; set; }
+
+    [MaxLength(255)]
+    public string? CdnServerHost { get; set; }
 }

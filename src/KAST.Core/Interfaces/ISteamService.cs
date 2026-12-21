@@ -31,6 +31,19 @@ public interface ISteamService
     /// and returns throughput measurements so the user can pick the optimal setting.
     /// </summary>
     Task<IReadOnlyList<BenchmarkResult>> BenchmarkDownloadAsync(IProgress<string>? log = null, CancellationToken ct = default);
+
+    string? PreferredCdnHost { get; }
+
+    Task<IReadOnlyList<CdnServerInfo>> GetCdnServersAsync(CancellationToken ct = default);
+
+    void SetPreferredCdnServer(string? host);
+}
+
+public class CdnServerInfo
+{
+    public string Host { get; init; } = string.Empty;
+    public bool IsIspCache { get; init; }
+    public int LoadPercent { get; init; }
 }
 
 public class SteamUserProfile

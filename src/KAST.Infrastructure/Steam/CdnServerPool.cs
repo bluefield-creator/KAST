@@ -46,6 +46,10 @@ internal sealed class CdnServerPool : IDisposable
 
     private readonly Task _monitorTask;
 
+    private volatile Server? _pinned;
+
+    private CancellationTokenSource _routeCts = new();
+
     /// <summary>
     /// Steam cell ID captured from <c>LoggedOnCallback</c>.
     /// Steam uses this to return geographically close CDN servers.
@@ -69,6 +73,24 @@ internal sealed class CdnServerPool : IDisposable
 
     // ── Public API ────────────────────────────────────────────────────────────
 
+    public CancellationToken RouteToken => Volatile.Read(ref _routeCts).Token;
+
+    public void Repoint(Server? pinned)
+    {
+        _pinned = pinned;
+
+        while (_proven.TryPop(out _)) { }
+        while (_available.TryTake(out _)) { }
+
+        var previousRouteStillReferencedByDownloads = Interlocked.Exchange(ref _routeCts, new CancellationTokenSource());
+        previousRouteStillReferencedByDownloads.Cancel();
+
+        _logger.LogInformation("CDN pool re-pointed to {Route}", pinned?.Host ?? "automatic selection");
+
+        if (pinned is null)
+            SignalRefill();
+    }
+
     /// <summary>
     /// Retrieves a server from the pool.
     /// Prefers proven-good servers from the current session.
@@ -77,6 +99,11 @@ internal sealed class CdnServerPool : IDisposable
     /// </summary>
     public Server GetServer(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+
+        if (_pinned is { } pinned)
+            return pinned;
+
         // Fast path: take a proven-good server from the current session
         if (_proven.TryPop(out var proven))
             return proven;
@@ -101,8 +128,20 @@ internal sealed class CdnServerPool : IDisposable
     /// Otherwise it is pushed to the proven stack for immediate reuse.
     /// </para>
     /// </summary>
-    public void ReturnServer(Server server, bool isFaulty)
+    public void ReturnServer(Server server, bool isFaulty) => ReturnServer(server, isFaulty, default);
+
+    public void ReturnServer(Server server, bool isFaulty, CancellationToken routeToken)
     {
+        if (routeToken.IsCancellationRequested)
+            return;
+
+        if (_pinned is not null)
+        {
+            if (isFaulty)
+                _logger.LogDebug("Pinned CDN server {Host} failed a request and stays pinned", server.Host);
+            return;
+        }
+
         if (isFaulty)
         {
             _logger.LogDebug("Discarding faulty CDN server: {Host}", server.Host);
@@ -145,7 +184,7 @@ internal sealed class CdnServerPool : IDisposable
                 if (_cts.Token.IsCancellationRequested)
                     break;
 
-                if (_available.Count >= MinimumPoolSize)
+                if (_pinned is not null || _available.Count >= MinimumPoolSize)
                     continue;
 
                 _logger.LogDebug("CDN pool below minimum ({Count}/{Min}) — refilling (cell {Cell})",
@@ -192,6 +231,9 @@ internal sealed class CdnServerPool : IDisposable
                         .Where(s => s.Type is "CDN" or "SteamCache")
                         .OrderBy(s => s.WeightedLoad)
                         .ToList();
+
+                    if (_pinned is not null)
+                        continue;
 
                     foreach (var s in sorted)
                         _available.Add(s, _cts.Token);
@@ -265,6 +307,7 @@ internal sealed class CdnServerPool : IDisposable
 
         _available.Dispose();
         _refillNeeded.Dispose();
+        _routeCts.Dispose();
         _cts.Dispose();
     }
 }

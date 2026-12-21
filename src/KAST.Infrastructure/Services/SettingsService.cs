@@ -76,7 +76,8 @@ public class SettingsService(KastDbContext db, IConfiguration configuration, IHo
             SystemAuthEnabled = settings.SystemAuthEnabled,
             SystemAuthDomain = settings.SystemAuthDomain,
             SystemAuthSource = settings.SystemAuthSource,
-            MissionDownloadBaseUrl = settings.MissionDownloadBaseUrl
+            MissionDownloadBaseUrl = settings.MissionDownloadBaseUrl,
+            CdnServerHost = settings.CdnServerHost
         };
 
         // Environment variable overrides (read-only, not persisted)
@@ -120,6 +121,9 @@ public class SettingsService(KastDbContext db, IConfiguration configuration, IHo
             existing.MissionDownloadBaseUrl = string.IsNullOrWhiteSpace(settings.MissionDownloadBaseUrl)
                 ? null
                 : settings.MissionDownloadBaseUrl.Trim();
+            existing.CdnServerHost = string.IsNullOrWhiteSpace(settings.CdnServerHost)
+                ? null
+                : settings.CdnServerHost.Trim().ToLowerInvariant();
         }
         await db.SaveChangesAsync(ct);
     }

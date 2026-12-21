@@ -294,5 +294,12 @@ public class KastApiModsEndToEndTests
 
         public Task<IReadOnlyList<BenchmarkResult>> BenchmarkDownloadAsync(IProgress<string>? log = null, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<BenchmarkResult>>(Array.Empty<BenchmarkResult>());
+
+        public string? PreferredCdnHost { get; private set; }
+
+        public Task<IReadOnlyList<CdnServerInfo>> GetCdnServersAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<CdnServerInfo>>(Array.Empty<CdnServerInfo>());
+
+        public void SetPreferredCdnServer(string? host) => PreferredCdnHost = host;
     }
 }

@@ -208,6 +208,10 @@ namespace KAST.Infrastructure.Data.Migrations
                     b.Property<bool>("AutoUpdateCheckEnabled")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("CdnServerHost")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("MetricsIntervalSeconds")
                         .HasColumnType("INTEGER");
 

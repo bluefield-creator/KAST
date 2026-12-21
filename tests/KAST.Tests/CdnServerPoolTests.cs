@@ -94,6 +94,74 @@ public class CdnServerPoolTests
         Assert.False(CdnServerPool.IsRateLimited(new IOException(message)));
     }
 
+    [Fact]
+    public void Repoint_PinsEveryRequestToChosenServer()
+    {
+        using var pool = CreateIdlePool();
+        pool.ReturnServer(CreateServerStub(), isFaulty: false);
+
+        Server pinned = new System.Net.DnsEndPoint("cache1-test.steamcontent.com", 443);
+        pool.Repoint(pinned);
+
+        Assert.Equal("cache1-test.steamcontent.com", pool.PinnedHost);
+        Assert.Equal(Server.ConnectionProtocol.HTTPS, pinned.Protocol); // hand-typed hosts go over HTTPS
+        Assert.Same(pinned, pool.GetServer(CancellationToken.None));
+        Assert.Same(pinned, pool.GetServer(CancellationToken.None));
+    }
+
+    [Fact]
+    public void Repoint_CancelsPreviousRouteToken_AndIssuesFreshOne()
+    {
+        using var pool = CreateIdlePool();
+        var before = pool.RouteToken;
+
+        pool.Repoint(new System.Net.DnsEndPoint("cache1-test.steamcontent.com", 443));
+
+        Assert.True(before.IsCancellationRequested);
+        Assert.False(pool.RouteToken.IsCancellationRequested);
+    }
+
+    [Fact]
+    public void Repoint_DropsCachedServers_AndStaleReturnsStayOut()
+    {
+        using var pool = CreateIdlePool();
+        var stale = CreateServerStub();
+        pool.ReturnServer(stale, isFaulty: false);
+        var oldRoute = pool.RouteToken;
+
+        pool.Repoint(new System.Net.DnsEndPoint("cache1-test.steamcontent.com", 443));
+        pool.Repoint(null); // back to automatic
+
+        // A request that started on the old route finishes and returns its server
+        pool.ReturnServer(stale, isFaulty: false, oldRoute);
+
+        Assert.Null(pool.PinnedHost);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => pool.GetServer(cancelled.Token));
+    }
+
+    [Fact]
+    public void ReturnServer_FaultyPinnedServer_IsKept()
+    {
+        using var pool = CreateIdlePool();
+        Server pinned = new System.Net.DnsEndPoint("cache1-test.steamcontent.com", 443);
+        pool.Repoint(pinned);
+
+        pool.ReturnServer(pinned, isFaulty: true, pool.RouteToken);
+
+        Assert.Same(pinned, pool.GetServer(CancellationToken.None));
+    }
+
+    private static CdnServerPool CreateIdlePool()
+    {
+        using var parent = new CancellationTokenSource();
+        parent.Cancel(); // keep the monitor from contacting Steam
+        var steamClient = new SteamClient();
+        var steamContent = steamClient.GetHandler<SteamContent>()!;
+        return new CdnServerPool(steamClient, steamContent, Substitute.For<ILogger>(), new OutputSanitizer(), parent.Token);
+    }
+
     private static SteamKitWebRequestException CreateWebRequestException(System.Net.HttpStatusCode statusCode)
     {
         using var response = new HttpResponseMessage(statusCode);

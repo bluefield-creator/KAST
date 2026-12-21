@@ -46,6 +46,14 @@ internal sealed class CdnServerPool : IDisposable
 
     private readonly Task _monitorTask;
 
+    // Admin-chosen server (Settings → General → Download server). When set, every
+    // request goes to it and the automatic supply above is bypassed.
+    private volatile Server? _pinned;
+
+    // Cancelled whenever the pool is re-pointed so requests still in flight on
+    // the previous server(s) abort and retry against the new route.
+    private CancellationTokenSource _routeCts = new();
+
     /// <summary>
     /// Steam cell ID captured from <c>LoggedOnCallback</c>.
     /// Steam uses this to return geographically close CDN servers.
@@ -69,6 +77,39 @@ internal sealed class CdnServerPool : IDisposable
 
     // ── Public API ────────────────────────────────────────────────────────────
 
+    /// <summary>The host every request is pinned to, or <c>null</c> for automatic selection.</summary>
+    public string? PinnedHost => _pinned?.Host;
+
+    /// <summary>
+    /// Token for the current route. It is cancelled by <see cref="Repoint"/>, so a
+    /// request started before the switch can abandon its old server and retry on
+    /// the new one. Capture it <em>before</em> calling <see cref="GetServer"/>.
+    /// </summary>
+    public CancellationToken RouteToken => Volatile.Read(ref _routeCts).Token;
+
+    /// <summary>
+    /// Points the pool at <paramref name="pinned"/> (or back to automatic selection
+    /// when <c>null</c>). Every cached server is dropped and requests in flight are
+    /// signalled through <see cref="RouteToken"/> to retry on the new route.
+    /// </summary>
+    public void Repoint(Server? pinned)
+    {
+        _pinned = pinned;
+
+        while (_proven.TryPop(out _)) { }
+        while (_available.TryTake(out _)) { }
+
+        var previous = Interlocked.Exchange(ref _routeCts, new CancellationTokenSource());
+        // Not disposed: downloads may still be registering on its token. A CTS
+        // without timers holds no unmanaged resources, so the GC reclaims it.
+        previous.Cancel();
+
+        _logger.LogInformation("CDN pool re-pointed to {Route}", pinned?.Host ?? "automatic selection");
+
+        if (pinned is null)
+            SignalRefill();
+    }
+
     /// <summary>
     /// Retrieves a server from the pool.
     /// Prefers proven-good servers from the current session.
@@ -77,6 +118,12 @@ internal sealed class CdnServerPool : IDisposable
     /// </summary>
     public Server GetServer(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+
+        // Admin override: one server serves everything, and it is never discarded
+        if (_pinned is { } pinned)
+            return pinned;
+
         // Fast path: take a proven-good server from the current session
         if (_proven.TryPop(out var proven))
             return proven;
@@ -101,8 +148,25 @@ internal sealed class CdnServerPool : IDisposable
     /// Otherwise it is pushed to the proven stack for immediate reuse.
     /// </para>
     /// </summary>
-    public void ReturnServer(Server server, bool isFaulty)
+    public void ReturnServer(Server server, bool isFaulty) => ReturnServer(server, isFaulty, default);
+
+    /// <summary>
+    /// Returns a server obtained while <paramref name="routeToken"/> was the current
+    /// <see cref="RouteToken"/>. A server from a route that has since been replaced
+    /// is dropped, so the old region never leaks back into rotation.
+    /// </summary>
+    public void ReturnServer(Server server, bool isFaulty, CancellationToken routeToken)
     {
+        if (routeToken.IsCancellationRequested)
+            return;
+
+        if (_pinned is not null)
+        {
+            if (isFaulty)
+                _logger.LogDebug("Pinned CDN server {Host} failed a request; keeping it as the admin chose", server.Host);
+            return;
+        }
+
         if (isFaulty)
         {
             _logger.LogDebug("Discarding faulty CDN server: {Host}", server.Host);
@@ -145,7 +209,7 @@ internal sealed class CdnServerPool : IDisposable
                 if (_cts.Token.IsCancellationRequested)
                     break;
 
-                if (_available.Count >= MinimumPoolSize)
+                if (_pinned is not null || _available.Count >= MinimumPoolSize)
                     continue;
 
                 _logger.LogDebug("CDN pool below minimum ({Count}/{Min}) — refilling (cell {Cell})",
@@ -192,6 +256,10 @@ internal sealed class CdnServerPool : IDisposable
                         .Where(s => s.Type is "CDN" or "SteamCache")
                         .OrderBy(s => s.WeightedLoad)
                         .ToList();
+
+                    // The admin may have pinned a server while discovery was running
+                    if (_pinned is not null)
+                        continue;
 
                     foreach (var s in sorted)
                         _available.Add(s, _cts.Token);
@@ -265,6 +333,7 @@ internal sealed class CdnServerPool : IDisposable
 
         _available.Dispose();
         _refillNeeded.Dispose();
+        _routeCts.Dispose();
         _cts.Dispose();
     }
 }

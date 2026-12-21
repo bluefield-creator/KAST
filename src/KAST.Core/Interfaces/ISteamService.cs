@@ -31,6 +31,38 @@ public interface ISteamService
     /// and returns throughput measurements so the user can pick the optimal setting.
     /// </summary>
     Task<IReadOnlyList<BenchmarkResult>> BenchmarkDownloadAsync(IProgress<string>? log = null, CancellationToken ct = default);
+
+    // ── Download server selection ──
+
+    /// <summary>The CDN host all Steam downloads are pinned to, or <c>null</c> for Steam's automatic choice.</summary>
+    string? PreferredCdnHost { get; }
+
+    /// <summary>
+    /// Lists the Steam CDN servers Steam offers this host, least loaded first.
+    /// Requires a Steam connection.
+    /// </summary>
+    Task<IReadOnlyList<CdnServerInfo>> GetCdnServersAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Pins every Steam download to <paramref name="host"/>, or returns to automatic
+    /// selection when it is <c>null</c> or empty. Takes effect immediately: requests
+    /// in flight on the previous server are abandoned and retried on the new one,
+    /// and data already written is kept.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="host"/> is not a valid host name.</exception>
+    void SetPreferredCdnServer(string? host);
+}
+
+/// <summary>A Steam content (CDN) server as offered by Steam's content server directory.</summary>
+public class CdnServerInfo
+{
+    public string Host { get; init; } = string.Empty;
+    /// <summary><c>CDN</c> for Valve servers, <c>SteamCache</c> for ISP caches.</summary>
+    public string Type { get; init; } = string.Empty;
+    public uint CellId { get; init; }
+    /// <summary>Current load reported by Steam (0–100).</summary>
+    public int Load { get; init; }
+    public float WeightedLoad { get; init; }
 }
 
 public class SteamUserProfile

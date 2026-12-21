@@ -60,6 +60,52 @@
                         Workers download files inside each Steam install. Parallel mod downloads controls how many Workshop mods run at once.
                     </MudText>
                 </div>
+                <div class="d-flex align-center gap-3 mt-4 flex-wrap">
+                    <div style="min-width:320px; flex:0 1 420px;">
+                        <MudSelect T="string" Value="_cdnSelection" ValueChanged="OnCdnSelectionChanged"
+                                   Label="Download server" Variant="Variant.Outlined" Dense="true"
+                                   Disabled="_cdnApplying">
+                            <MudSelectItem T="string" Value="@CdnAutomatic">Automatic (Steam picks)</MudSelectItem>
+                            @foreach (var server in _cdnServers)
+                            {
+                                <MudSelectItem T="string" Value="@server.Host">
+                                    @server.Host · @(server.Type == "SteamCache" ? "ISP cache" : "Valve") · cell @server.CellId · load @server.Load%
+                                </MudSelectItem>
+                            }
+                            @if (_cdnPinnedOutsideList)
+                            {
+                                <MudSelectItem T="string" Value="@_cdnSelection">@_cdnSelection (current)</MudSelectItem>
+                            }
+                            <MudSelectItem T="string" Value="@CdnCustom">Custom host…</MudSelectItem>
+                        </MudSelect>
+                    </div>
+                    <MudTooltip Text="Ask Steam for the servers it offers this host">
+                        <MudIconButton Icon="@Icons.Material.Outlined.Refresh" OnClick="LoadCdnServersAsync"
+                                       Disabled="@(_cdnLoading || !SteamService.IsConnected)" aria-label="Refresh server list" />
+                    </MudTooltip>
+                    @if (_cdnLoading || _cdnApplying)
+                    {
+                        <MudProgressCircular Size="Size.Small" Indeterminate="true" />
+                    }
+                </div>
+                @if (_cdnCustomMode)
+                {
+                    <div class="d-flex align-center gap-3 mt-2 flex-wrap">
+                        <div style="min-width:320px; flex:0 1 420px;">
+                            <MudTextField @bind-Value="_cdnCustomHost" Label="Server host name" Placeholder="cache1-example.steamcontent.com"
+                                          Variant="Variant.Outlined" Margin="Margin.Dense" />
+                        </div>
+                        <MudButton Variant="Variant.Outlined" OnClick="ApplyCustomCdnHostAsync"
+                                   Disabled="@(_cdnApplying || string.IsNullOrWhiteSpace(_cdnCustomHost))">Use this server</MudButton>
+                    </div>
+                }
+                <MudText Typo="Typo.caption" Color="Color.Secondary" Class="d-block mt-1">
+                    Applies straight away to every Steam download, mods and server files alike. Requests in progress move to the new server; finished files are kept.
+                    @if (!SteamService.IsConnected)
+                    {
+                        <span> Connect to Steam to list servers.</span>
+                    }
+                </MudText>
                 <div class="d-flex align-center gap-3 mt-3 flex-wrap">
                     <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveGeneralSettings">Save</MudButton>
                     <MudTooltip Text="Find servers and mods whose folder no longer exists and re-base them onto the current directories.">
@@ -980,6 +1026,18 @@
 
     private int _activePanelIndex = 0;
 
+    private const string CdnAutomatic = "";
+    private const string CdnCustom = "__custom__"; // underscores: never a valid host name
+    private IReadOnlyList<CdnServerInfo> _cdnServers = [];
+    private string _cdnSelection = CdnAutomatic;
+    private bool _cdnCustomMode;
+    private string? _cdnCustomHost;
+    private bool _cdnLoading;
+    private bool _cdnApplying;
+    private bool _cdnPinnedOutsideList =>
+        _cdnSelection != CdnAutomatic && _cdnSelection != CdnCustom &&
+        !_cdnServers.Any(s => string.Equals(s.Host, _cdnSelection, StringComparison.OrdinalIgnoreCase));
+
     protected override async Task OnInitializedAsync()
     {
         _authSettings = Configuration.GetKastAuthSettings();
@@ -991,6 +1049,7 @@
         _serversDirectory = settings.ServersDirectory;
         _parallelDownloads = settings.ParallelDownloads;
         _parallelModDownloads = settings.ParallelModDownloads;
+        _cdnSelection = settings.CdnServerHost ?? CdnAutomatic;
         _systemAuthEnabled = settings.SystemAuthEnabled;
         _systemAuthDomain = settings.SystemAuthDomain;
         _systemAccountStatus = await AccountService.GetSystemAccountProviderStatusAsync();
@@ -1004,6 +1063,10 @@
         // blocked on an HTTP call; CheckForUpdate handles its own errors.
         if (_autoUpdateCheckEnabled)
             _ = InvokeAsync(() => CheckForUpdate(showSnackbar: false));
+
+        // Same for the download-server list: one Steam directory call, off the first render
+        if (SteamService.IsConnected)
+            _ = InvokeAsync(async () => { await LoadCdnServersAsync(); StateHasChanged(); });
     }
 
     /// <summary>Route section: /settings/{general|accounts|steam|api-keys|service|updates}.</summary>
@@ -1761,6 +1824,79 @@
             suffix++;
         }
         return $"{value:0.0} {suffixes[suffix]}";
+    }
+
+    private async Task LoadCdnServersAsync()
+    {
+        if (!SteamService.IsConnected) return;
+        _cdnLoading = true;
+        try
+        {
+            _cdnServers = await SteamService.GetCdnServersAsync();
+            if (_cdnServers.Count == 0)
+                Snackbar.Add("Steam returned no download servers", Severity.Warning);
+        }
+        catch (Exception ex)
+        {
+            Snackbar.Add($"Could not list download servers: {OutputSanitizer.SanitizeException(ex)}", Severity.Error);
+        }
+        finally { _cdnLoading = false; }
+    }
+
+    private async Task OnCdnSelectionChanged(string? value)
+    {
+        if (value == CdnCustom)
+        {
+            _cdnCustomMode = true;
+            return;
+        }
+
+        _cdnCustomMode = false;
+        await ApplyCdnServerAsync(string.IsNullOrEmpty(value) ? null : value);
+    }
+
+    private Task ApplyCustomCdnHostAsync() => ApplyCdnServerAsync(_cdnCustomHost);
+
+    /// <summary>
+    /// Re-points live downloads first, then persists, so the switch never waits
+    /// on the database and a bad host is rejected before anything is saved.
+    /// </summary>
+    private async Task ApplyCdnServerAsync(string? host)
+    {
+        _cdnApplying = true;
+        var previous = SteamService.PreferredCdnHost;
+        try
+        {
+            SteamService.SetPreferredCdnServer(host);
+            var applied = SteamService.PreferredCdnHost;
+            try
+            {
+                var settings = await SettingsService.GetSettingsAsync();
+                settings.CdnServerHost = applied;
+                await SettingsService.UpdateSettingsAsync(settings);
+            }
+            catch
+            {
+                SteamService.SetPreferredCdnServer(previous);
+                throw;
+            }
+
+            _cdnSelection = applied ?? CdnAutomatic;
+            _cdnCustomMode = false;
+            _cdnCustomHost = null;
+            Snackbar.Add(applied is null
+                ? "Download server set to automatic. Active downloads moved over."
+                : $"Downloads now use {applied}. Active downloads moved over.", Severity.Success);
+        }
+        catch (ArgumentException ex)
+        {
+            Snackbar.Add(OutputSanitizer.SanitizeException(ex), Severity.Error);
+        }
+        catch (Exception ex)
+        {
+            Snackbar.Add($"Could not change download server: {OutputSanitizer.SanitizeException(ex)}", Severity.Error);
+        }
+        finally { _cdnApplying = false; }
     }
 
     private async Task RunBenchmark()
